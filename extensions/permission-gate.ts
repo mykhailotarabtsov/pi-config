@@ -1,93 +1,306 @@
 import * as os from "node:os";
 import * as path from "node:path";
-import { existsSync, lstatSync, realpathSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+
+/*
+  Permission gate v2.
+
+  Modes:
+    bypass (default) - never prompts. Only the credential vault and the
+      catastrophic-command floor are enforced.
+    guard            - bypass, plus asks once for secret-shaped files, writes
+      outside the project root, and other gray-zone actions.
+    off              - the gate does nothing.
+
+  Design rule: determinism before friction. Commands are classified by what each
+  pipeline segment does, not by the presence of shell operators. Trust is
+  persistent (permissions.json), and headless subagents read the same policy
+  instead of inheriting in-memory session state.
+*/
+
+type Mode = "off" | "bypass" | "guard";
+
+interface Policy {
+  mode: Mode;
+  allow: string[];
+  deny: string[];
+  ask: string[];
+  vault: string[];
+  safeRoots: string[];
+}
+
+const DEFAULT_POLICY: Policy = { mode: "bypass", allow: [], deny: [], ask: [], vault: [], safeRoots: [] };
+let vaultExtra: string[] = [];
+const policyVault = () => vaultExtra;
 
 const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls"]);
 const PATH_TOOLS = new Set([...READ_ONLY_TOOLS, "write", "edit"]);
-const MUTATING_TOOLS = new Set(["write", "edit"]);
 
-// Shell operators make an otherwise harmless-looking command difficult to
-// classify safely. Treat the whole command as requiring approval rather than
-// trying to prove that every chained segment is read-only.
-const SHELL_CONTROL = /[\n\r;&|`$()<>\\]/;
-const GIT_PUSH_COMMAND = /\bgit(?:\s+(?:--[^\s;&|]+|-[^\s;&|]+)(?:\s+[^\s;&|]+)?)*\s+push(?:\s|$)/i;
-// This is intentionally an obvious-command guard, not an OS sandbox. It catches
-// common publishing paths while leaving comprehensive enforcement to the host.
-const PUBLISH_COMMAND = /(?:\bnpm|pnpm|yarn|bun)\s+publish\b|\b(?:cargo|twine)\s+publish\b|\btwine\s+upload\b|\b(?:docker|podman)\s+push\b|\bgh\s+(?:pr\s+create|release\s+(?:create|upload))\b/i;
+// Tier A: unambiguously credential-bearing. Denied in every mode except `off`.
+const VAULT_DIRS = [
+  ".ssh", ".gnupg", ".aws", ".azure", ".config/gcloud", ".kube", ".docker/config.json",
+  ".npmrc", ".pypirc", ".netrc", ".git-credentials", ".pgpass", ".vault-token", ".terraform.d",
+  ".cloudflare", "Library/Keychains", "Library/Application Support/com.apple.TCC",
+];
+const VAULT_MARKERS = [
+  "id_rsa", "id_ed25519", "id_ecdsa", "keychain", "service-account", "client_secret.json",
+  "application_default_credentials.json", "google-services.json", "cookies.sqlite", "auth.json",
+  ".tfstate", ".tfvars", ".kdbx", ".p12", ".pem", "secrets.keystore",
+];
+const SYSTEM_VAULT = ["/etc/sudoers", "/etc/shadow", "/var/root", "/private/etc/sudoers", "/private/var/root"];
 
-function containsGitPush(command: string): boolean {
-  return GIT_PUSH_COMMAND.test(command.replaceAll(/["']/g, ""));
+// Tier B: normal developer files that can hold secrets. Asked only in guard.
+const SENSITIVE_MARKERS = [".env", "secrets.json", "api-key", "apikey", "auth_token", "token.json"];
+
+const GIT_PUSH = /\bgit(?:\s+(?:--\S+|-\S+))*\s+push\b/i;
+const PUBLISH = /\b(?:npm|pnpm|yarn|bun|cargo|twine)\s+(?:publish|upload)\b|\b(?:docker|podman)\s+push\b|\bgh\s+(?:pr\s+create|release\s+(?:create|upload))\b/i;
+
+function agentDir(): string {
+  const configured = process.env.PI_CODING_AGENT_DIR;
+  if (!configured) return path.join(os.homedir(), ".pi", "agent");
+  return path.resolve(configured.startsWith("~/") ? path.join(os.homedir(), configured.slice(2)) : configured);
 }
 
-function containsPublishCommand(command: string): boolean {
-  return PUBLISH_COMMAND.test(command.replaceAll(/["']/g, ""));
+const policyPath = () => path.join(agentDir(), "permissions.json");
+const auditPath = () => path.join(agentDir(), "permissions-audit.jsonl");
+
+function expand(raw: string): string {
+  const trimmed = String(raw).trim();
+  if (!trimmed) return "";
+  const resolved = trimmed.replace(/\$TMPDIR/g, process.env.TMPDIR ?? os.tmpdir()).replace(/\$HOME/g, os.homedir());
+  if (resolved.startsWith("~")) return path.join(os.homedir(), resolved.slice(1));
+  return path.resolve(resolved);
 }
 
-type ToolSourceInfo = {
-  path?: unknown;
-  source?: unknown;
-  package?: unknown;
-  server?: unknown;
-  serverName?: unknown;
-  mcpServer?: unknown;
-  [key: string]: unknown;
-};
+function loadPolicy(): Policy {
+  const file = policyPath();
+  if (!existsSync(file)) return DEFAULT_POLICY;
+  try {
+    const raw = JSON.parse(readFileSync(file, "utf8")) as Partial<Policy>;
+    return {
+      mode: raw.mode === "off" || raw.mode === "guard" ? raw.mode : "bypass",
+      allow: Array.isArray(raw.allow) ? raw.allow.map(String) : [],
+      deny: Array.isArray(raw.deny) ? raw.deny.map(String) : [],
+      ask: Array.isArray(raw.ask) ? raw.ask.map(String) : [],
+      vault: Array.isArray(raw.vault) ? raw.vault.map(expand) : [],
+      safeRoots: Array.isArray(raw.safeRoots) ? raw.safeRoots.map(expand) : [],
+    };
+  } catch {
+    return DEFAULT_POLICY;
+  }
+}
 
-type RegisteredTool = { name?: unknown; sourceInfo?: ToolSourceInfo; source?: ToolSourceInfo };
+function canonicalForms(target: string): string[] {
+  const forms = new Set<string>([target]);
+  try {
+    forms.add(realpathSync(target));
+  } catch {
+    // The target may not exist yet: resolve the deepest existing ancestor so a
+    // symlinked directory still exposes its real location.
+    let dir = target;
+    const tail: string[] = [];
+    while (true) {
+      try {
+        forms.add(path.join(realpathSync(dir), ...tail));
+        break;
+      } catch {
+        const parent = path.dirname(dir);
+        if (parent === dir) break;
+        tail.unshift(path.basename(dir));
+        dir = parent;
+      }
+    }
+  }
+  return [...forms];
+}
 
-function sourceInfoText(sourceInfo: ToolSourceInfo | undefined): string {
-  if (!sourceInfo) return "";
-  return Object.entries(sourceInfo)
+function within(filePath: string, root: string): boolean {
+  const base = root.toLowerCase();
+  const folded = filePath.toLowerCase();
+  return folded === base || folded.startsWith(base.endsWith(path.sep) ? base : base + path.sep);
+}
+
+function vaultHit(rawPath: unknown, cwd: string): string | null {
+  if (typeof rawPath !== "string" || !rawPath.trim()) return null;
+  const absolute = path.isAbsolute(rawPath) ? rawPath : path.resolve(cwd, rawPath);
+  const projectRoots = canonicalForms(process.env.PI_PERMISSION_ROOT ?? cwd);
+  for (const form of canonicalForms(absolute)) {
+    const lowered = form.toLowerCase();
+    for (const base of [...VAULT_DIRS, ...policyVault()]) {
+      if (within(form, base.startsWith("/") ? base : path.join(os.homedir(), base))) return base;
+    }
+    for (const system of SYSTEM_VAULT) if (within(form, system)) return system;
+    // Filename markers apply everywhere except inside the working project, where
+    // files such as src/auth.json are ordinary application data.
+    if (projectRoots.some((root) => within(form, root))) continue;
+    for (const marker of VAULT_MARKERS) if (lowered.includes(marker)) return marker;
+  }
+  return null;
+}
+
+function isSensitive(rawPath: unknown, cwd: string): boolean {
+  if (typeof rawPath !== "string" || !rawPath.trim()) return false;
+  const absolute = path.isAbsolute(rawPath) ? rawPath : path.resolve(cwd, rawPath);
+  return SENSITIVE_MARKERS.some((marker) => absolute.toLowerCase().includes(marker));
+}
+
+/* ---------------- Bash classification ---------------- */
+
+function stripHeredoc(command: string): string {
+  return command.replace(/<<-?(['"]?)([A-Za-z_]+)\1[\s\S]*?\n[ \t]*\2[ \t]*(?=\n|$)/g, "<<HEREDOC");
+}
+
+function splitSegments(command: string): string[] {
+  const segments: string[] = [];
+  let buffer = "";
+  let quote: string | null = null;
+  let depth = 0;
+  for (let index = 0; index < command.length; index += 1) {
+    const character = command[index];
+    if (quote) {
+      if (character === quote) quote = null;
+      buffer += character;
+      continue;
+    }
+    if (character === "'" || character === '"') { quote = character; buffer += character; continue; }
+    if (character === "(") { depth += 1; buffer += character; continue; }
+    if (character === ")") { depth = Math.max(0, depth - 1); buffer += character; continue; }
+    const pair = command.slice(index, index + 2);
+    if (depth === 0 && (pair === "&&" || pair === "||")) {
+      if (buffer.trim()) segments.push(buffer.trim());
+      buffer = "";
+      index += 1;
+      continue;
+    }
+    if (depth === 0 && (character === ";" || character === "|" || character === "\n")) {
+      if (buffer.trim()) segments.push(buffer.trim());
+      buffer = "";
+      continue;
+    }
+    if (depth === 0 && (character === ">" || character === "<")) {
+      if (buffer.trim()) segments.push(buffer.trim());
+      buffer = "";
+      let cursor = index + 1;
+      if (command[cursor] === ">") cursor += 1;
+      if (command[cursor] === "&") { index = cursor; continue; }
+      let target = "";
+      while (cursor < command.length && !/[\s;&|<>]/.test(command[cursor])) { target += command[cursor]; cursor += 1; }
+      if (target) segments.push(`__redirect__ ${target}`);
+      index = cursor - 1;
+      continue;
+    }
+    buffer += character;
+  }
+  if (buffer.trim()) segments.push(buffer.trim());
+  return segments;
+}
+
+function segmentTokens(segment: string): string[] {
+  return segment.replace(/["']/g, "").split(/\s+/).filter(Boolean);
+}
+
+function segmentProgram(segment: string): string {
+  const tokens = segmentTokens(segment);
+  let program = tokens[0] ?? "";
+  while (/^[A-Za-z_][A-Za-z0-9_]*=$/.test(program)) program = tokens.shift() ?? "";
+  if (program === "time" || program === "timeout") program = tokens[1] ?? program;
+  return program;
+}
+
+function commandPaths(command: string, cwd: string): string[] {
+  const forms: string[] = [];
+  const patterns = [
+    /(?:^|\s)(~\/|\/|\.{1,2}\/)[^\s;&|`$()<>]+/g,
+    /(["'])((?:~\/|\/|\.{1,2}\/)[^"';&|`$()<>]+)\1/g,
+  ];
+  for (const pattern of patterns) {
+    for (const match of command.matchAll(pattern)) {
+      const raw = match[2] ?? match[1];
+      forms.push(raw.startsWith("~") ? expand(raw) : path.resolve(cwd, raw));
+    }
+  }
+  return forms;
+}
+
+function isCatastrophic(segments: string[], cwd: string, command: string): string | null {
+  if (/:\(\)\s*\{[^}]*\|\s*[^}]*&\s*\}/.test(command)) return "fork bomb is blocked";
+  if (/\b(?:curl|wget)\b[^;|&]*\|\s*(?:sudo\s+)?(?:ba|z|d|k)?sh\b/i.test(command)) return "piping a remote script into a shell is blocked";
+  for (const segment of segments) {
+    const program = segmentProgram(segment);
+    const tokens = segmentTokens(segment);
+    if (program === "sudo") return "sudo is always blocked";
+    if (program === "eval") return "eval is always blocked";
+    if (program === "mkfs" || program.startsWith("mkfs.")) return "mkfs is always blocked";
+    if (program === "rm") {
+      const recursive = tokens.some((token) => /^-[a-z]*r[a-z]*$/i.test(token) || token === "--recursive");
+      const targets = tokens.slice(1).filter((token) => !token.startsWith("-"));
+      const dangerous = targets.some((target) => {
+        if (target === "/" || target === "~" || target === "$HOME" || target === os.homedir()) return true;
+        return ["/etc", "/usr", "/var", "/home", "/System", "/Library"].some((root) => within(target, root) && path.resolve(cwd, target) === path.resolve(target));
+      });
+      if (recursive && dangerous) return "recursive delete of a system or home directory is blocked";
+    }
+    if (program === "chmod" && tokens.some((token) => /777/.test(token) || /[ug]o\+s/.test(token))) return "world-writable or setuid chmod is blocked";
+    if ((program === "dd" || program === "tee") && tokens.some((token) => /\/dev\/(?:sd[a-z]|hd[a-z]|nvme\d|vd[a-z]|xvd[a-z]|mmcblk)/i.test(token))) return "writing to a raw device is blocked";
+  }
+  return null;
+}
+
+function classifyCommand(command: string, cwd: string): { tier: "safe" | "vault" | "catastrophic" | "sensitive"; reason: string } {
+  const cleaned = stripHeredoc(command);
+  const segments = splitSegments(cleaned);
+  const catastrophic = isCatastrophic(segments, cwd, cleaned);
+  if (catastrophic) return { tier: "catastrophic", reason: catastrophic };
+  for (const candidate of commandPaths(cleaned, cwd)) {
+    const hit = vaultHit(candidate, cwd);
+    if (hit) return { tier: "vault", reason: `touches credential path ${candidate}` };
+  }
+  for (const segment of segments) {
+    if (segment.startsWith("__redirect__ ")) {
+      const target = segment.slice(12);
+      if (vaultHit(target, cwd)) return { tier: "vault", reason: `writes to credential path ${target}` };
+    }
+  }
+  if (SENSITIVE_MARKERS.some((marker) => command.toLowerCase().includes(marker))) {
+    return { tier: "sensitive", reason: "touches an .env or secret-shaped file" };
+  }
+  return { tier: "safe", reason: "" };
+}
+
+function isMcpToolName(name: string): boolean {
+  return name === "mcp" || name === "mcpScript" || /^(?:mcp|mcp-script)(?:__|[_:./-])/i.test(name) || /(?:^|[_:./-])mcp(?:$|[_:./-])/i.test(name);
+}
+
+// The MCP adapter registers tools whose names do not contain "mcp", so the
+// registration source is the reliable signal.
+function isMcpSource(source: Record<string, unknown> | undefined): boolean {
+  if (!source) return false;
+  const text = Object.entries(source)
     .filter(([, value]) => typeof value === "string")
     .map(([key, value]) => `${key}:${value}`)
     .join(" ")
     .toLowerCase();
-}
-
-function isMcpSourceInfo(sourceInfo: ToolSourceInfo | undefined): boolean {
-  if (!sourceInfo) return false;
-  const text = sourceInfoText(sourceInfo);
-  return /(?:^|[\\\\/:@._-])pi-mcp-adapter(?:$|[\\\\/:@._-])/.test(text)
-    || /(?:^|[\\\\/:@._-])mcp-adapter(?:$|[\\\\/:@._-])/.test(text)
-    || /(?:^|[\\\\/:._-])mcp(?:$|[\\\\/:._-])/.test(String(sourceInfo.source ?? "").toLowerCase());
-}
-
-function mcpServerFromSource(sourceInfo: ToolSourceInfo | undefined): string | undefined {
-  if (!sourceInfo) return undefined;
-  for (const key of ["server", "serverName", "mcpServer"]) {
-    const value = sourceInfo[key];
-    if (typeof value === "string" && value.trim()) return value.trim().toLowerCase();
-  }
-  return undefined;
-}
-
-function isMcpToolName(toolName: string): boolean {
-  return toolName === "mcp"
-    || toolName === "mcpScript"
-    || /^(?:mcp|mcp-script)(?:__|[_:./-])/i.test(toolName)
-    || /(?:^|[_:./-])mcp(?:$|[_:./-])/i.test(toolName);
-}
-
-function mcpToolKey(toolName: string, input: Record<string, unknown>): string {
-  if (toolName === "mcp") {
-    const server = typeof input.server === "string" ? input.server : "";
-    const tool = typeof input.tool === "string" ? input.tool : "";
-    return server ? `${server}/${tool}` : tool || "mcp";
-  }
-  return toolName;
+  return /(?:^|[\\/:@._-])pi-mcp-adapter(?:$|[\\/:@._-])/.test(text)
+    || /(?:^|[\\/:@._-])mcp-adapter(?:$|[\\/:@._-])/.test(text)
+    || /(?:^|[\/:._-])mcp(?:$|[/\/:._-])/.test(String(source.source ?? "").toLowerCase());
 }
 
 // Browser QA is the one headless MCP exception. Match the configured server,
 // including the adapter's qualified tool names, not a generic "browser" alias.
-function isBrowserMcpRequest(toolName: string, input: Record<string, unknown>, source?: ToolSourceInfo): boolean {
+function isBrowserMcpRequest(toolName: string, input: Record<string, unknown>, source?: Record<string, unknown>): boolean {
   const server = "chrome-devtools";
   const qualified = (name: unknown) => typeof name === "string"
     && /^(?:chrome-devtools_|chrome_devtools_|mcp__chrome[-_]devtools__)/.test(name);
-  if (toolName !== "mcp") {
-    return toolName !== "mcpScript" && (mcpServerFromSource(source) === server || qualified(toolName));
-  }
-  // Auth actions are always captain-managed, never delegated.
+  const serverFromSource = (info: Record<string> | undefined) => {
+    if (!info) return undefined;
+    for (const key of ["server", "serverName", "mcpServer"]) {
+      const value = info[key];
+      if (typeof value === "string" && value.trim()) return value.trim().toLowerCase();
+    }
+    return undefined;
+  };
+  if (toolName !== "mcp") return toolName !== "mcpScript" && (serverFromSource(source) === server || qualified(toolName));
   if (input.action) return false;
   if (input.tool) return input.server ? input.server === server : qualified(input.tool);
   if (input.connect) return input.connect === server;
@@ -97,677 +310,331 @@ function isBrowserMcpRequest(toolName: string, input: Record<string, unknown>, s
   return true; // Gateway status/search only; no call, connection, or auth action.
 }
 
-function mcpScriptText(input: Record<string, unknown>): string {
-  for (const key of ["script", "code", "source"]) {
-    if (typeof input[key] === "string") return input[key] as string;
-  }
-  return "";
-}
-
-const DANGEROUS_BASH = [
-  /\bsudo\b/,
-  /\brm\b/,
-  /\b(mv|cp|touch|mkdir|rmdir|truncate|ln|install)\b/,
-  /\bchmod\b/,
-  /\bchown\b/,
-  /\bkill(all)?\b/,
-  /\bpkill\b/,
-  /\bdd\b/,
-  /\b(sh|bash|zsh)\s+-c\b/,
-  /\b(sh|bash|zsh)\s+\S+/,
-  /(?:^|\s)(?:source|\.)\s+\S+/,
-  /\b(node|deno|python|python3|perl|ruby)\s+(-e|-c)\b/,
-  /\b(curl|wget)\b.*\|\s*(sh|bash|zsh)\b/,
-  /\b(curl|wget)\b.*(?:--upload-file|-T\b|--data(?:-raw|-binary)?\b|-X\s*(?:POST|PUT|PATCH|DELETE)\b)/,
-  /\b(npm|pnpm|yarn|bun)\s+(i|install|add|remove|uninstall|dlx|create|exec)\b/,
-  /\b(pip|pip3|uv|poetry)\s+(install|add|remove)\b/,
-  /\bgit\s+(reset|clean|checkout|switch|restore|rebase|merge|push|commit|add|rm)\b/,
-  /\b(find|xargs)\b.*\b-exec\b/,
-  /\btee\b/,
-];
-
-// Extract common path-shaped arguments from Bash commands. This is not a
-// shell parser, but it catches absolute paths and explicit ../ escapes while
-// leaving ordinary project commands such as `npm test` uninterrupted.
-const COMMAND_PATH = /(?:^|\s)(~\/|\/|\.{1,2}\/)[^\s;&|`$()<>]+/g;
-const COMMAND_ASSIGNMENT_PATH = /(?:^|\s)[A-Za-z_][A-Za-z0-9_]*=(~\/|\/|\.{1,2}\/)[^\s;&|`$()<>]+/g;
-const QUOTED_COMMAND_PATH = /(["'])((?:~\/|\/|\.{1,2}\/)[^"';&|`$()<>]+)\1/g;
-
-const SENSITIVE_FILE_NAMES = new Set([
-  ".envrc",
-  ".npmrc",
-  ".pypirc",
-  ".netrc",
-  ".git-credentials",
-  ".bash_history",
-  ".zsh_history",
-  ".python_history",
-  ".npm_history",
-  ".psql_history",
-  ".pgpass",
-  ".my.cnf",
-  ".s3cfg",
-  ".boto",
-  ".vault-token",
-  "google-services.json",
-  "id_rsa",
-  "id_ed25519",
-  "id_ecdsa",
-  "id_dsa",
-  "auth.json",
-  "credentials.json",
-  "secrets.json",
-  "secret.json",
-  "token.json",
-  "tokens.json",
-  "cookies.json",
-  "cookies.sqlite",
-  "session.json",
-  "client_secret.json",
-  "service-account.json",
-  "application_default_credentials.json",
-]);
-
-const SENSITIVE_FILE_SUFFIXES = [
-  ".pem",
-  ".key",
-  ".p12",
-  ".pfx",
-  ".jks",
-  ".keystore",
-  ".kdbx",
-  ".tfstate",
-  ".tfstate.backup",
-  ".tfvars",
-  ".tfvars.json",
-  ".secret",
-  ".secrets",
-];
-
-const SENSITIVE_DIRECTORY_NAMES = new Set([
-  ".ssh",
-  ".gnupg",
-  ".aws",
-  ".azure",
-  ".kube",
-  ".docker",
-  ".terraform.d",
-  ".git",
-  ".env",
-  ".envs",
-  ".credentials",
-  ".keys",
-  ".secrets",
-  ".security",
-  "keychains",
-]);
-
-const MACOS_SENSITIVE_PATH_PREFIXES = [
-  "/etc",
-  "/private/etc",
-  "/var/db",
-  "/private/var/db",
-  "/var/root",
-  "/private/var/root",
-  "/library/keychains",
-  "/system/library/keychains",
-  "/library/application support/com.apple.tcc",
-  "/private/library/application support/com.apple.tcc",
-  "/system/library/application support/com.apple.tcc",
-];
-
-const MACOS_SENSITIVE_PATH_PATTERNS = [
-  /(?:^|\/)library\/application support\/com\.apple\.tcc(?:\/|$)/,
-  /(?:^|\/)library\/keychains(?:\/|$)/,
-];
-
-const MUTATION_PROTECTED_DIRECTORY_NAMES = new Set(["node_modules"]);
-
-const SENSITIVE_COMMAND_MARKERS = [
-  ".env",
-  ...SENSITIVE_FILE_NAMES,
-  ...SENSITIVE_FILE_SUFFIXES,
-];
-
-function normalizePath(rawPath: unknown, cwd: string): string {
-  if (typeof rawPath !== "string" || rawPath.length === 0) return "(unknown path)";
-  const expanded = rawPath.startsWith("~/") ? path.join(process.env.HOME ?? "", rawPath.slice(2)) : rawPath;
-  return path.normalize(path.isAbsolute(expanded) ? expanded : path.join(cwd, expanded));
-}
-
-function displayPath(filePath: string): string {
-  const home = process.env.HOME;
-  if (home && filePath.startsWith(home)) return `~${filePath.slice(home.length)}`;
-  return filePath;
-}
-
-function hasPathSegment(filePath: string, names: Set<string>): boolean {
-  return filePath.replaceAll(path.sep, "/").toLowerCase().split("/").some((segment) => names.has(segment));
-}
-
-function normalizeComparisonPath(filePath: string): string {
-  return path.posix.normalize(filePath.replaceAll("\\", "/")).toLowerCase();
-}
-
-function isWithinPathPrefix(filePath: string, prefix: string): boolean {
-  return filePath === prefix || filePath.startsWith(`${prefix}/`);
-}
-
-function isSensitivePath(filePath: string): boolean {
-  const candidates = [filePath];
-  if (filePath !== "(unknown path)") {
-    const resolved = resolveForBoundary(filePath);
-    if (resolved) candidates.push(resolved);
-  }
-  return candidates.some((candidate) => {
-    const normalized = normalizeComparisonPath(candidate);
-    const segments = normalized.split("/");
-    const basename = segments.at(-1) ?? "";
-    const envFile = basename === ".env" || basename.startsWith(".env.");
-    const sensitiveNamePattern = /^(?:(?:credentials|secret|token|client_secret|service-account)(?:[.-]|$)|firebase-adminsdk-)/;
-    const sensitiveConfigPath = segments.some((segment, index) =>
-      segment === ".config" && ["gcloud", "gh"].includes(segments[index + 1] ?? ""),
-    );
-    return envFile
-      || SENSITIVE_FILE_NAMES.has(basename)
-      || sensitiveNamePattern.test(basename)
-      || basename.startsWith("pulumi.") && /\.(ya?ml|json)$/.test(basename)
-      || SENSITIVE_FILE_SUFFIXES.some((suffix) => basename.endsWith(suffix))
-      || segments.some((segment) => SENSITIVE_DIRECTORY_NAMES.has(segment))
-      || sensitiveConfigPath
-      || MACOS_SENSITIVE_PATH_PREFIXES.some((prefix) => isWithinPathPrefix(normalized, prefix))
-      || MACOS_SENSITIVE_PATH_PATTERNS.some((pattern) => pattern.test(normalized));
-  });
-}
-
-function resolveForBoundary(filePath: string): string | null {
-  let current = path.resolve(filePath);
-  const suffix: string[] = [];
-
-  // New files do not exist yet. Resolve their nearest existing parent so a
-  // symlinked project directory cannot escape the project boundary.
-  while (!existsSync(current)) {
-    let isSymlink = false;
-    try {
-      isSymlink = lstatSync(current).isSymbolicLink();
-    } catch {
-      // The path component does not exist; continue toward its parent.
-    }
-    if (isSymlink) {
-      try {
-        return path.join(realpathSync(current), ...suffix);
-      } catch {
-        // An unresolved symlink cannot be safely classified.
-        return null;
-      }
-    }
-
-    const parent = path.dirname(current);
-    if (parent === current) return path.resolve(filePath);
-    suffix.unshift(path.basename(current));
-    current = parent;
-  }
-
-  try {
-    return path.join(realpathSync(current), ...suffix);
-  } catch {
-    return null;
-  }
-}
-
-function isWithinProject(filePath: string, cwd: string): boolean {
-  if (filePath === "(unknown path)") return false;
-  const resolvedProject = resolveForBoundary(cwd);
-  const resolvedFile = resolveForBoundary(filePath);
-  if (!resolvedProject || !resolvedFile) return false;
-  const relative = path.relative(resolvedProject, resolvedFile);
-  return relative === "" || (!relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
-}
-
-function isLexicallyWithin(filePath: string, root: string): boolean {
-  if (filePath === "(unknown path)") return false;
-  const relative = path.relative(path.resolve(root), path.resolve(filePath));
-  return relative === "" || (!relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
-}
-
-function isSymlinkEscape(filePath: string, boundaryRoot: string): boolean {
-  return isLexicallyWithin(filePath, boundaryRoot) && !isWithinProject(filePath, boundaryRoot);
-}
-
-function isWithinGlobalPi(filePath: string): boolean {
-  const home = process.env.HOME;
-  if (!home || filePath === "(unknown path)") return false;
-
-  let resolvedGlobalPi: string;
-  try {
-    resolvedGlobalPi = realpathSync(path.join(home, ".pi"));
-  } catch {
-    return false;
-  }
-
-  const resolvedFile = resolveForBoundary(filePath);
-  if (!resolvedFile) return false;
-  const relative = path.relative(resolvedGlobalPi, resolvedFile);
-  return relative === "" || (!relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
-}
-
-function resourceRootsFromEnvironment(): string[] {
-  return (process.env.PI_PERMISSION_RESOURCE_ROOTS ?? "")
+export default function (pi: ExtensionAPI) {
+  const globals = globalThis as Record<string, unknown>;
+  let policy = loadPolicy();
+  let policyStat = safeStat(policyPath());
+  vaultExtra = policy.vault;
+  const sessionGrants = new Set<string>();
+  const sourceCache = new Map<string, Record<string, unknown> | undefined>();
+  const isChild = process.env.PI_SUBAGENT_CHILD === "1";
+  const noPublish = process.env.PI_PERMISSION_NO_PUBLISH === "1" && process.env.PI_PERMISSION_ALLOW_PUBLISH !== "1";
+  const resourceRoots = (process.env.PI_PERMISSION_RESOURCE_ROOTS ?? "")
     .split(path.delimiter)
     .map((root) => root.trim())
-    .filter(Boolean)
-    .map((root) => {
-      try {
-        return realpathSync(root);
-      } catch {
-        return null;
-      }
-    })
-    .filter((root): root is string => Boolean(root));
-}
+    .filter(Boolean);
+  const selfFiles = new Set([
+    path.resolve(new URL(import.meta.url).pathname),
+    policyPath(),
+    auditPath(),
+  ]);
 
-function isWithinTrustedSubagentResource(filePath: string): boolean {
-  const resolvedFile = resolveForBoundary(filePath);
-  if (!resolvedFile || isSensitivePath(resolvedFile)) return false;
-  return resourceRootsFromEnvironment().some((root) => {
-    const relative = path.relative(root, resolvedFile);
-    return relative === "" || (!relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
-  });
-}
-
-function commandPathArguments(command: string): string[] {
-  const normalizedCommand = command.replaceAll(/["']/g, "");
-  const paths: string[] = [];
-  for (const match of command.matchAll(QUOTED_COMMAND_PATH)) paths.push(match[2]);
-  for (const match of normalizedCommand.matchAll(COMMAND_PATH)) paths.push(match[0].trim());
-  for (const match of normalizedCommand.matchAll(COMMAND_ASSIGNMENT_PATH)) {
-    paths.push(match[0].slice(match[0].indexOf("=") + 1).trim());
-  }
-  return paths;
-}
-
-function containsSensitivePath(command: string, cwd: string): boolean {
-  const normalized = command.replaceAll("\\", "/").replaceAll(/["']/g, "").toLowerCase();
-  const directoryPath = /(?:^|[\s/])(?:\.ssh|\.gnupg|\.aws|\.azure|\.kube|\.docker|\.terraform\.d|\.git)(?:[\s/]|$)/;
-  const configPath = /(?:^|[\s/])\.config\/(?:gcloud|gh)(?:[\s/]|$)/;
-  const namedSecretFile = /(?:^|[\s/])(?:credentials|secret|token|client_secret|service-account|firebase-adminsdk-)[^\s/]*(?:\.(?:json|ya?ml|txt|env|cfg|ini))(?=$|[\s/])/;
-  const pulumiConfig = /(?:^|[\s/])pulumi\.[^\s/]+\.(?:ya?ml|json)(?=$|[\s/])/;
-  const sensitiveDirectory = normalized.split(/[\s/]+/).some((segment) => SENSITIVE_DIRECTORY_NAMES.has(segment));
-  const sensitivePathArgument = commandPathArguments(command).some((rawPath) =>
-    isSensitivePath(normalizePath(rawPath, cwd)),
-  );
-  return SENSITIVE_COMMAND_MARKERS.some((marker) => normalized.includes(marker.toLowerCase()))
-    || directoryPath.test(normalized)
-    || sensitiveDirectory
-    || configPath.test(normalized)
-    || namedSecretFile.test(normalized)
-    || pulumiConfig.test(normalized)
-    || sensitivePathArgument;
-}
-
-function containsOutOfProjectPath(command: string, cwd: string, boundaryRoot: string): boolean {
-  return commandPathArguments(command).some((rawPath) =>
-    !isWithinProject(normalizePath(rawPath, cwd), boundaryRoot),
-  );
-}
-
-function containsSymlinkEscape(command: string, cwd: string, boundaryRoot: string): boolean {
-  return commandPathArguments(command).some((rawPath) =>
-    isSymlinkEscape(normalizePath(rawPath, cwd), boundaryRoot),
-  );
-}
-
-function isDangerousBash(command: string): boolean {
-  // Do this before checking dangerous words. Otherwise `ls file ; rm -rf dir`
-  // can match a read-only prefix and bypass the dangerous-command check.
-  if (SHELL_CONTROL.test(command)) return true;
-  const normalized = command.replaceAll(/["']/g, "").toLowerCase();
-  return DANGEROUS_BASH.some((pattern) => pattern.test(normalized));
-}
-
-export default function (pi: ExtensionAPI) {
-  const trustedExactCommands = new Set<string>();
-  const trustedToolPaths = new Set<string>();
-  const trustedMcpTools = new Set<string>();
-  const trustedMcpScripts = new Set<string>();
-  const trustedAllMutatingTools = new Set<string>();
-  let allowSafeOperationsForSession = false;
-  const permissionGateGlobal = globalThis as Record<string, unknown>;
-  const publishPermissionState = (safeOperationsEnabled: boolean) => {
-    const previousState = permissionGateGlobal.__permissionGate as { safeOperationsEnabled?: unknown } | undefined;
-    permissionGateGlobal.__permissionGate = { safeOperationsEnabled };
-    if (previousState?.safeOperationsEnabled !== safeOperationsEnabled) {
-      const requestRender = permissionGateGlobal.__footerRequestRender;
-      if (typeof requestRender === "function") requestRender();
-    }
+  const publishState = () => {
+    globals.__permissionGate = { mode: policy.mode, safeOperationsEnabled: policy.mode !== "off" };
+    const requestRender = globals.__footerRequestRender;
+    if (typeof requestRender === "function") requestRender();
   };
-  publishPermissionState(false);
+  publishState();
 
-  const isSubagentChild = process.env.PI_SUBAGENT_CHILD === "1";
-  const userAgentDir = path.resolve(
-    process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent"),
-    "agents",
-  );
-  const browserDefinition = process.env.PI_SUBAGENT_AGENT_DEFINITION;
-  const isTrustedBrowserDefinition = (() => {
-    if (!browserDefinition || !path.isAbsolute(browserDefinition)) return false;
+  function safeStat(file: string): number {
     try {
-      const definition = realpathSync(browserDefinition);
-      const expected = realpathSync(path.join(userAgentDir, "browser-tester.md"));
-      return definition === expected;
+      return statSync(file).mtimeMs;
     } catch {
-      return false;
+      return 0;
     }
-  })();
-  const isTrustedBrowserTester = isSubagentChild
-    && process.env.PI_SUBAGENT_AGENT === "browser-tester"
-    && process.env.PI_SUBAGENT_AGENT_SOURCE === "user"
-    && isTrustedBrowserDefinition;
-  const noPublishIdentity = process.env.PI_PERMISSION_NO_PUBLISH === "1";
-  const withPermissionDialog = async <T>(label: string, dialog: () => Promise<T>): Promise<T> => {
+  }
+
+  function refreshPolicy() {
+    const stat = safeStat(policyPath());
+    if (stat !== policyStat) {
+      policyStat = stat;
+      policy = loadPolicy();
+      vaultExtra = policy.vault;
+      publishState();
+    }
+  }
+
+  function record(entry: Record<string, unknown>) {
+    try {
+      const text = JSON.stringify({ t: new Date().toISOString(), ...entry })
+        .replace(/(?:sk|pk|ghp|xox[baprs])-[A-Za-z0-9_-]{6,}/g, "<redacted:token>")
+        .replace(/Bearer\s+[A-Za-z0-9._-]{6,}/gi, "Bearer <redacted>")
+        .replace(/AKIA[A-Z0-9]{8,}/g, "<redacted:aws>");
+      mkdirSync(agentDir(), { recursive: true });
+      appendFileSync(auditPath(), `${text}\n`);
+      if (safeStat(auditPath()) > 1_000_000) {
+        writeFileSync(auditPath(), readFileSync(auditPath(), "utf8").slice(-500_000));
+      }
+    } catch {
+      // Audit is best-effort; telemetry must never break the gate.
+    }
+  }
+
+  function matchesRule(patterns: string[], text: string): string | null {
+    for (const pattern of patterns) {
+      try {
+        if (new RegExp(pattern, "i").test(text)) return pattern;
+      } catch {
+        // Invalid rules are skipped rather than crashing the gate.
+      }
+    }
+    return null;
+  }
+
+  async function askOnce(label: string, message: string, ctx: ExtensionContext, scope: string): Promise<boolean> {
+    if (!ctx.hasUI) return false;
     pi.events.emit("herdr:blocked", { active: true, label });
     try {
-      return await dialog();
+      const choice = await ctx.ui.select(`${label}\n\n${message}`, ["Allow once", scope, "Block"]);
+      return choice !== null && choice !== "Block";
     } finally {
       pi.events.emit("herdr:blocked", { active: false });
     }
-  };
+  }
 
-  pi.on("session_start", async () => {
-    allowSafeOperationsForSession = false;
-    publishPermissionState(false);
-  });
+  function safeRootsFor(cwd: string): string[] {
+    return [
+      process.env.PI_PERMISSION_ROOT ?? cwd,
+      agentDir(),
+      process.env.TMPDIR ?? os.tmpdir(),
+      ...policy.safeRoots,
+      ...resourceRoots,
+    ];
+  }
 
-  const checkBashPermission = async (command: string, cwd: string, ctx: ExtensionContext) => {
-    if (noPublishIdentity && containsGitPush(command)) {
-      return { allowed: false as const, reason: "git push is blocked for headless subagents" };
-    }
-    if (noPublishIdentity && containsPublishCommand(command)) {
-      return { allowed: false as const, reason: "Publishing commands are blocked for headless subagents" };
-    }
+  function isInSafeRoots(filePath: string, cwd: string): boolean {
+    return canonicalForms(filePath).some((form) => safeRootsFor(cwd).some((root) => within(form, root)));
+  }
 
-    const boundaryRoot = process.env.PI_PERMISSION_ROOT ?? ctx.cwd;
-    const sensitive = containsSensitivePath(command, cwd);
-    const dangerous = isDangerousBash(command);
-    const outsideProject = containsOutOfProjectPath(command, cwd, boundaryRoot);
-    const symlinkEscape = containsSymlinkEscape(command, cwd, boundaryRoot);
-    const subagentOutsideRoot = isSubagentChild && !isWithinProject(cwd, boundaryRoot);
+  async function decideBash(command: string, cwd: string, ctx: ExtensionContext): Promise<{ allowed: boolean; reason?: string }> {
+    refreshPolicy();
+    if (policy.mode === "off") return { allowed: true };
 
-    if (!command || (!dangerous && !sensitive && !outsideProject && !subagentOutsideRoot) || trustedExactCommands.has(command)) {
-      return { allowed: true as const };
-    }
-    if (allowSafeOperationsForSession && !dangerous && !sensitive && !symlinkEscape && !subagentOutsideRoot) {
-      return { allowed: true as const };
+    if (noPublish && (PUBLISH.test(command) || GIT_PUSH.test(command))) {
+      record({ mode: policy.mode, tool: "bash", action: "deny", reason: "publish blocked for headless subagent", command });
+      return { allowed: false, reason: "Publishing commands are blocked for headless subagents. Set PI_PERMISSION_ALLOW_PUBLISH=1 if this is intentional." };
     }
 
-    if (isSubagentChild) {
-      return {
-        allowed: false as const,
-        reason: sensitive
-          ? "Sensitive-path Bash command blocked for headless subagent"
-          : "Unsafe Bash command blocked for headless subagent",
-      };
+    const denyRule = matchesRule(policy.deny, command);
+    if (denyRule) {
+      record({ mode: policy.mode, tool: "bash", action: "deny", reason: "deny rule", command });
+      return { allowed: false, reason: `Blocked by permissions.json deny rule: ${denyRule}` };
     }
 
-    if (!ctx.hasUI) {
-      return {
-        allowed: false as const,
-        reason: `Permission required for ${sensitive ? "sensitive" : "unsafe"} Bash command, but no UI is available`,
-      };
+    const classification = classifyCommand(command, cwd);
+    if (classification.tier === "catastrophic") {
+      record({ mode: policy.mode, tool: "bash", action: "deny", reason: classification.reason, command });
+      return { allowed: false, reason: classification.reason };
     }
-
-    const choice = await withPermissionDialog(
-      "Unsafe Bash",
-      () => ctx.ui.select(`${sensitive ? "🚨 Sensitive-path Bash command" : "⚠️ Allow unsafe Bash command"}?\n\n${command}`, [
-        "Allow once",
-        ...(!dangerous && !sensitive && !symlinkEscape && outsideProject ? ["Allow safe operations for this session"] : []),
-        "Trust exact command for this session",
-        "Block",
-      ]),
-    );
-
-    if (choice === "Allow safe operations for this session" && !dangerous && !sensitive && !symlinkEscape && outsideProject) {
-      allowSafeOperationsForSession = true;
-      publishPermissionState(true);
-      return { allowed: true as const };
+    if (classification.tier === "vault") {
+      record({ mode: policy.mode, tool: "bash", action: "deny", reason: classification.reason, command });
+      return { allowed: false, reason: `Vault: ${classification.reason}` };
     }
-    if (choice === "Trust exact command for this session") {
-      trustedExactCommands.add(command);
-      return { allowed: true as const };
-    }
-    if (choice === "Allow once") return { allowed: true as const };
-    return { allowed: false as const, reason: "Blocked by permission gate" };
-  };
+    if (classification.tier === "safe") return { allowed: true };
 
-  pi.registerCommand("permissions", {
-    description: "Show or clear session permission-gate trust rules",
-    handler: async (args, ctx) => {
-      const action = String(args ?? "").trim();
-      if (action === "clear") {
-        trustedExactCommands.clear();
-        trustedToolPaths.clear();
-        trustedMcpTools.clear();
-        trustedMcpScripts.clear();
-        trustedAllMutatingTools.clear();
-        allowSafeOperationsForSession = false;
-        publishPermissionState(false);
-        ctx.ui.notify("Permission trust rules cleared", "info");
-        return;
+    if (policy.mode === "bypass") return { allowed: true };
+
+    const allowRule = matchesRule(policy.allow, command);
+    if (allowRule) return { allowed: true };
+    if (sessionGrants.has(`bash:${command}`)) return { allowed: true };
+
+    const approved = await askOnce("Permission Gate", command.slice(0, 400), ctx, "Allow this command for this session");
+    if (approved) sessionGrants.add(`bash:${command}`);
+    record({ mode: policy.mode, tool: "bash", action: approved ? "ask-allow" : "ask-block", reason: classification.reason, command });
+    return { allowed: approved, reason: approved ? undefined : classification.reason };
+  }
+
+  async function decideTool(pi_: ExtensionAPI, toolName: string, input: Record<string, unknown>, ctx: ExtensionContext) {
+    refreshPolicy();
+    if (policy.mode === "off") return undefined;
+
+    if (policy.mode !== "bypass" && (toolName === "write" || toolName === "edit")) {
+      const target = String(input.path ?? "");
+      if (target && selfFiles.has(path.resolve(ctx.cwd, target))) {
+        record({ mode: policy.mode, tool: toolName, action: "deny", reason: "self-protection" });
+        return { block: true, reason: "The permission gate's own code and policy are edited by the user, not by the agent." };
       }
+    }
 
-      const lines = [
-        "**Permission Gate Session Trust**",
-        "",
-        `- Trusted bash commands: ${trustedExactCommands.size}`,
-        `- Trusted file tool/path pairs: ${trustedToolPaths.size}`,
-        `- Trusted MCP tools: ${trustedMcpTools.size}`,
-        `- Trusted MCP scripts: ${trustedMcpScripts.size}`,
-        `- Trusted all-tool entries: ${trustedAllMutatingTools.size}`,
-        `- Safe operations for this session: ${allowSafeOperationsForSession ? "enabled" : "disabled"}`,
-        "",
-        "Run `/permissions clear` to clear all session trust rules and disable safe operations.",
-      ];
+    if (toolName === "bash") {
+      const decision = await decideBash(String(input.command ?? ""), ctx.cwd, ctx);
+      return decision.allowed ? undefined : { block: true, reason: decision.reason };
+    }
 
-      pi.sendMessage({ customType: "permission-gate", content: lines.join("\n"), display: true });
-    },
-  });
+    if (PATH_TOOLS.has(toolName)) {
+      const rawPath = input.path;
+      if (typeof rawPath === "string" && rawPath.trim()) {
+        const hit = vaultHit(rawPath, ctx.cwd);
+        if (hit) {
+          record({ mode: policy.mode, tool: toolName, action: "deny", reason: `vault path ${hit}` });
+          return { block: true, reason: `Vault path is not accessible: ${hit}` };
+        }
+        const absolute = path.isAbsolute(rawPath) ? rawPath : path.resolve(ctx.cwd, rawPath);
+        const mutating = toolName === "write" || toolName === "edit";
+        if (mutating && !isInSafeRoots(absolute, ctx.cwd)) {
+          if (policy.mode === "guard") {
+            if (sessionGrants.has(`dir:${path.dirname(absolute)}`)) return undefined;
+            const approved = await askOnce("Write outside project", `${toolName} ${absolute}`, ctx, `Allow writes to ${path.dirname(absolute)} for this session`);
+            if (approved) sessionGrants.add(`dir:${path.dirname(absolute)}`);
+            record({ mode: policy.mode, tool: toolName, action: approved ? "ask-allow" : "ask-block", reason: "outside project root" });
+            return approved ? undefined : { block: true, reason: "Path is outside every safe root" };
+          }
+        }
+        if (policy.mode === "guard" && isSensitive(rawPath, ctx.cwd)) {
+          if (sessionGrants.has(`path:${absolute}`)) return undefined;
+          const approved = await askOnce("Sensitive file", `${toolName} ${absolute}`, ctx, "Allow this path for this session");
+          if (approved) sessionGrants.add(`path:${absolute}`);
+          record({ mode: policy.mode, tool: toolName, action: approved ? "ask-allow" : "ask-block", reason: "sensitive file" });
+          return approved ? undefined : { block: true, reason: "Sensitive file requires approval" };
+        }
+      }
+    }
 
-  pi.on("user_bash", async (event, ctx) => {
-    const permission = await checkBashPermission(event.command, event.cwd, ctx);
-    if (permission.allowed) return undefined;
-    return {
-      result: {
-        output: permission.reason,
-        exitCode: 1,
-        cancelled: false,
-        truncated: false,
-      },
-    };
-  });
-
-  pi.on("tool_call", async (event, ctx) => {
-    const registeredTools = (() => {
+    // Headless children keep a fail-closed tool surface. Interactive sessions in
+    // bypass mode do not gate MCP tools at all.
+    let toolSource = sourceCache.get(toolName);
+    if (toolSource === undefined && !sourceCache.has(toolName)) {
       try {
-        return (pi as ExtensionAPI & { getAllTools?: () => RegisteredTool[] }).getAllTools?.() ?? [];
+        const tools = pi_.getAllTools?.() ?? [];
+        const tool = tools.find((entry: { name: string; sourceInfo?: unknown; source?: unknown }) => entry.name === toolName);
+        toolSource = (tool?.sourceInfo ?? tool?.source) as Record<string, unknown> | undefined;
       } catch {
-        return [];
+        toolSource = undefined;
       }
-    })();
-    const registeredTool = registeredTools.find((tool) => tool.name === event.toolName);
-    const sourceInfo = registeredTool?.sourceInfo ?? registeredTool?.source;
-    const sourceMcp = isMcpSourceInfo(sourceInfo);
-    const classifiedMcp = sourceMcp || isMcpToolName(event.toolName);
-
-    // A headless child must not gain an unclassified tool merely because the
-    // host added it after the allowlist was built. Known MCP tools are handled
-    // below; all other unknown tools fail closed.
-    const knownBuiltinTool = PATH_TOOLS.has(event.toolName) || event.toolName === "bash";
-    if (isSubagentChild && !registeredTool && !classifiedMcp && !knownBuiltinTool) {
-      return { block: true, reason: `Unknown tool blocked for headless subagent: ${event.toolName}` };
+      sourceCache.set(toolName, toolSource);
+    }
+    if (isChild && (isMcpToolName(toolName) || isMcpSource(toolSource))) {
+      const browserTester = process.env.PI_SUBAGENT_AGENT === "browser-tester" && process.env.PI_SUBAGENT_AGENT_SOURCE === "user";
+      if (browserTester && toolName !== "mcpScript" && isBrowserMcpRequest(toolName, input, toolSource)) {
+        return undefined;
+      }
+      record({ mode: policy.mode, tool: toolName, action: "deny", reason: "MCP blocked for headless child" });
+      return { block: true, reason: `MCP tool blocked for headless subagent: ${toolName}` };
     }
 
-    // Subagents run in headless `pi --mode json -p --no-session` child processes.
-    // They cannot answer UI permission prompts, so allow normal work only inside
-    // the parent project and block sensitive or out-of-boundary operations.
-    if (event.toolName === "bash") {
-      const permission = await checkBashPermission(String(event.input.command ?? ""), ctx.cwd, ctx);
-      if (!permission.allowed) return { block: true, reason: permission.reason };
-    }
-
-    if (PATH_TOOLS.has(event.toolName)) {
-      const boundaryRoot = process.env.PI_PERMISSION_ROOT ?? ctx.cwd;
-      const rawPath = READ_ONLY_TOOLS.has(event.toolName) && event.toolName !== "read"
-        ? event.input.path ?? ctx.cwd
-        : event.input.path;
-      const filePath = normalizePath(rawPath, ctx.cwd);
-      const key = `${event.toolName}:${filePath}`;
-      const sensitive = isSensitivePath(filePath);
-      const protectedMutation = MUTATING_TOOLS.has(event.toolName)
-        && hasPathSegment(filePath, MUTATION_PROTECTED_DIRECTORY_NAMES);
-      const inProject = isWithinProject(filePath, boundaryRoot);
-      const symlinkEscape = isSymlinkEscape(filePath, boundaryRoot);
-      const globalPiRead = READ_ONLY_TOOLS.has(event.toolName)
-        && !isSubagentChild
-        && !sensitive
-        && isWithinGlobalPi(filePath);
-      const trustedSubagentResourceRead = READ_ONLY_TOOLS.has(event.toolName)
-        && isSubagentChild
-        && isWithinTrustedSubagentResource(filePath);
-      const needsApproval = sensitive
-        || protectedMutation
-        || symlinkEscape
-        || (!inProject && !globalPiRead && !trustedSubagentResourceRead);
-
-      // Ordinary project reads, searches, listings, and edits are allowed without interruption.
-      // Non-sensitive global ~/.pi reads are also allowed for interactive users;
-      // sensitive paths, mutations, symlink escapes, and headless access remain guarded.
-      if (!needsApproval) return undefined;
-      const canEnableSafeOperations = filePath !== "(unknown path)"
-        && !sensitive
-        && !protectedMutation
-        && !symlinkEscape
-        && !inProject
-        && !globalPiRead;
-      if (allowSafeOperationsForSession && canEnableSafeOperations) return undefined;
-      if (!sensitive && MUTATING_TOOLS.has(event.toolName) && trustedAllMutatingTools.has(event.toolName)) return undefined;
-      if (trustedToolPaths.has(key)) return undefined;
-
-      if (isSubagentChild) {
-        return {
-          block: true,
-          reason: sensitive || protectedMutation || symlinkEscape
-            ? `Protected path blocked for headless subagent: ${displayPath(filePath)}`
-            : `Project boundary blocked for headless subagent: ${displayPath(filePath)}`,
-        };
-      }
-
-      if (!ctx.hasUI) {
-        return { block: true, reason: `Permission required for ${event.toolName} to ${displayPath(filePath)}, but no UI is available` };
-      }
-
-      const choice = await withPermissionDialog(
-        "Protected path",
-        () => ctx.ui.select(
-          `${sensitive || protectedMutation || symlinkEscape ? "🚨 Protected path" : "📁 Outside project"}\n\nTool: ${event.toolName}\nPath: ${displayPath(filePath)}\n\nAllow?`,
-          [
-            "Allow once",
-            ...(canEnableSafeOperations ? ["Allow safe operations for this session"] : []),
-            "Trust this file for this session",
-            ...(MUTATING_TOOLS.has(event.toolName) ? [`Trust all ${event.toolName} calls for this session`] : []),
-            "Block",
-          ],
-        ),
-      );
-
-      if (choice === "Allow safe operations for this session" && canEnableSafeOperations) {
-        allowSafeOperationsForSession = true;
-        publishPermissionState(true);
-        return undefined;
-      }
-      if (choice === "Trust this file for this session") {
-        trustedToolPaths.add(key);
-        return undefined;
-      }
-      if (choice === `Trust all ${event.toolName} calls for this session`) {
-        trustedAllMutatingTools.add(event.toolName);
-        return undefined;
-      }
-      if (choice === "Allow once") return undefined;
-      return { block: true, reason: "Blocked by permission gate" };
-    }
-
-    if (classifiedMcp) {
-      const key = mcpToolKey(event.toolName, event.input);
-      const trustedBrowserMcp = isTrustedBrowserTester && isBrowserMcpRequest(event.toolName, event.input, sourceInfo);
-      if (noPublishIdentity && !trustedBrowserMcp) {
-        return { block: true, reason: "MCP calls are blocked for headless subagents" };
-      }
-      // mcpScript executes its own internal calls in the vendor adapter, so the
-      // only safe hook available here is approval of the entire script. Direct
-      // tools additionally require provenance for the approved browser server;
-      // an adapter path without server metadata is not trusted by a child.
-      if (trustedBrowserMcp && event.toolName !== "mcpScript") return undefined;
-
-      const script = event.toolName === "mcpScript" ? mcpScriptText(event.input) : "";
-      if (event.toolName === "mcpScript" && !script) {
-        return { block: true, reason: "MCP script is missing a nonempty script body; blocked fail-closed" };
-      }
-      const trustKey = script ? `script:${script}` : key;
-      if (script ? trustedMcpScripts.has(trustKey) : trustedMcpTools.has(key)) return undefined;
-
-      if (isSubagentChild) {
-        return {
-          block: true,
-          reason: script
-            ? "MCP script blocked for headless subagent; trusted user browser provenance is required"
-            : `MCP tool blocked for headless subagent: ${key}`,
-        };
-      }
-
-      if (!ctx.hasUI) {
-        return {
-          block: true,
-          reason: script
-            ? "Permission required for the entire MCP script, but no UI is available"
-            : `Permission required for MCP tool ${key}, but no UI is available`,
-        };
-      }
-
-      const preview = script || JSON.stringify(event.input.args ?? event.input, null, 2);
-      const choice = await withPermissionDialog(
-        script ? "MCP script" : "MCP tool",
-        () => ctx.ui.select(
-          `${script ? "🔌 Allow entire MCP script?" : "🔌 Allow MCP tool call?"}\n\n${key}\n\nArgs:\n${preview.slice(0, 8_000)}`,
-          [
-            "Allow once",
-            ...(script ? ["Trust this MCP script for this session"] : ["Trust this MCP tool for this session"]),
-            "Block",
-          ],
-        ),
-      );
-
-      if (choice === "Trust this MCP script for this session" && script) {
-        trustedMcpScripts.add(trustKey);
-        return undefined;
-      }
-      if (choice === "Trust this MCP tool for this session") {
-        trustedMcpTools.add(key);
-        return undefined;
-      }
-      if (choice === "Allow once") return undefined;
-      return { block: true, reason: "Blocked by permission gate" };
+    if (isChild) {
+      const registered = (() => {
+        try {
+          return (pi_.getAllTools?.() ?? []).map((tool: { name: string }) => tool.name);
+        } catch {
+          return [];
+        }
+      })();
+      const known = PATH_TOOLS.has(toolName) || toolName === "bash" || registered.includes(toolName);
+      if (!known) return { block: true, reason: `Unknown tool blocked for headless subagent: ${toolName}` };
     }
 
     return undefined;
+  }
+
+  pi.on("session_start", () => {
+    sessionGrants.clear();
+    refreshPolicy();
+    publishState();
   });
 
-  pi.on("session_shutdown", async () => {
-    trustedExactCommands.clear();
-    trustedToolPaths.clear();
-    trustedMcpTools.clear();
-    trustedMcpScripts.clear();
-    trustedAllMutatingTools.clear();
-    allowSafeOperationsForSession = false;
-    publishPermissionState(false);
+  pi.on("session_shutdown", () => {
+    globals.__permissionGate = undefined;
+  });
+
+  pi.on("user_bash", async (event, ctx) => {
+    const decision = await decideBash(event.command, event.cwd, ctx);
+    if (decision.allowed) return undefined;
+    return { result: { output: decision.reason ?? "Blocked by permission gate", exitCode: 1, cancelled: false, truncated: false } };
+  });
+
+  pi.on("tool_call", (event, ctx) => decideTool(pi, event.toolName, event.input as Record<string, unknown>, ctx));
+
+  function persistPolicy(next: Policy) {
+    try {
+      mkdirSync(agentDir(), { recursive: true });
+      writeFileSync(policyPath(), `${JSON.stringify(next, null, 2)}\n`);
+      policyStat = safeStat(policyPath());
+    } catch {
+      // Persisting is best-effort; the session keeps the in-memory policy.
+    }
+  }
+
+  pi.registerCommand("permissions", {
+    description: "Show or change permission-gate mode and rules",
+    handler: async (args, ctx) => {
+      const action = String(args ?? "").trim();
+      if (!action) {
+        pi.sendMessage({
+          customType: "permission-gate",
+          content: [
+            "**Permission Gate**",
+            "",
+            `- Mode: ${policy.mode}`,
+            `- Vault bases: ${VAULT_DIRS.length + vaultExtra.length}`,
+            `- Session grants: ${sessionGrants.size}`,
+            `- Rules: ${policy.allow.length} allow, ${policy.deny.length} deny, ${policy.ask.length} ask`,
+            `- Audit: ${auditPath()}`,
+            "",
+            "`/permissions bypass|guard|off`",
+            "`/permissions allow|deny|ask <regex>`",
+            "`/permissions vault <path>` · `/permissions safe-root <path>`",
+            "`/permissions grants` · `/permissions log [n]` · `/permissions clear`",
+          ].join("\n"),
+          display: true,
+        });
+        return;
+      }
+
+      if (action === "bypass" || action === "guard" || action === "off") {
+        policy = { ...policy, mode: action };
+        persistPolicy(policy);
+        publishState();
+        ctx.ui.notify(`Permission mode: ${action}`, "info");
+        return;
+      }
+
+      if (action === "grants") {
+        const grants = [...sessionGrants];
+        pi.sendMessage({ customType: "permission-gate", content: grants.length ? grants.join("\n") : "No session grants.", display: true });
+        return;
+      }
+
+      if (action === "clear") {
+        sessionGrants.clear();
+        ctx.ui.notify("Session grants cleared", "info");
+        return;
+      }
+
+      if (action.startsWith("log")) {
+        const count = Number(action.split(/\s+/)[1]) || 20;
+        try {
+          const tail = readFileSync(auditPath(), "utf8").trim().split("\n").slice(-count);
+          pi.sendMessage({ customType: "permission-gate", content: tail.length ? tail.join("\n") : "No audit entries.", display: true });
+        } catch {
+          ctx.ui.notify("No audit log yet", "info");
+        }
+        return;
+      }
+
+      const rule = /^(allow|deny|ask|vault|safe-root)\s+(.+)$/.exec(action);
+      if (rule) {
+        const kind = rule[1];
+        const value = rule[2];
+        if (kind === "vault" || kind === "safe-root") {
+          const key = kind === "vault" ? "vault" : "safeRoots";
+          policy = { ...policy, [key]: [...policy[key as "vault" | "safeRoots"], expand(value)] };
+          vaultExtra = policy.vault;
+        } else {
+          try {
+            new RegExp(value);
+          } catch (error) {
+            ctx.ui.notify(`Invalid regex: ${(error as Error).message}`, "error");
+            return;
+          }
+          policy = { ...policy, [kind as "allow" | "deny" | "ask"]: [...policy[kind as "allow" | "deny" | "ask"], value] };
+        }
+        persistPolicy(policy);
+        ctx.ui.notify(`Saved ${kind} rule: ${value}`, "info");
+        return;
+      }
+
+      ctx.ui.notify("Unknown /permissions action", "warning");
+    },
   });
 }

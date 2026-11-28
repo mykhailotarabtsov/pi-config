@@ -120,10 +120,11 @@ test('browser MCP bypass requires user-agent provenance, definition path, and an
     const unknownChild = harness({ tools: [{ name: 'read' }] })
     assert.equal((await unknownChild.call({ toolName: 'unclassified_child_tool', input: {} }, { cwd: project }))?.block, true)
 
+    // Interactive sessions are not MCP-gated; only headless children are.
     delete process.env.PI_SUBAGENT_CHILD
-    const interactive = harness({ tools: [{ name: 'browser_navigate', sourceInfo: { path: '/host/node_modules/pi-mcp-adapter/index.js' } }], choice: 'Allow once' })
-    assert.equal(await interactive.call({ toolName: 'browser_navigate', input: {} }, { cwd: project, hasUI: true, choice: 'Allow once' }), undefined)
-    assert.equal(interactive.selections.length, 1)
+    const interactive = harness({ tools: [{ name: 'browser_navigate', sourceInfo: { path: '/host/node_modules/pi-mcp-adapter/index.js' } }] })
+    assert.equal(await interactive.call({ toolName: 'browser_navigate', input: {} }, { cwd: project, hasUI: true, choice: 'Block' }), undefined)
+    assert.equal(interactive.selections.length, 0)
   })
 })
 

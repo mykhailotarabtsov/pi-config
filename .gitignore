@@ -7,6 +7,8 @@ trust.json
 
 # Auto-generated / machine-specific
 sessions/
+permissions-audit.jsonl
+
 mcp-cache.json
 mcp-npx-cache.json
 pi-debug.log

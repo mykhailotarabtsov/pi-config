@@ -14,6 +14,9 @@ This checkout is the portable resource set for Pi. General coding rules live in
   Herdr, and codebase learning.
 - `extensions/` — auto-discovered UI, permission, artifact, and subagent
   integrations. `themes/` contains selectable themes.
+- `permissions.json` — permission-gate policy. Default mode is `bypass`: no
+  prompts, only credential-vault paths and destructive commands are blocked.
+  Switch with `/permissions guard|bypass|off`.
 - `setup.sh` and `scripts/setup.mjs` — safe installation and synchronization.
   `tests/` covers setup, permissions, subagents, UI, and artifacts.
 

@@ -1,0 +1,8 @@
+{
+  "mode": "bypass",
+  "allow": [],
+  "deny": [],
+  "ask": [],
+  "vault": [],
+  "safeRoots": []
+}

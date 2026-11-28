@@ -10,7 +10,11 @@ auto-discovered extensions, themes, and safe setup helpers.
   unit-tester, and browser-tester.
 - `prompts/` — implementation, review, planning, handoff, and pickup templates.
 - `skills/` — optional review, commit, GitHub, Herdr, MCP, and codebase workflows.
-- `extensions/` — startup/UI, permission, artifacts, and subagent integrations.
+- `extensions/` — startup/UI, artifacts, subagent integrations, and the
+  permission gate. `extensions/backup/` holds the parked v1 gate, which Pi does
+  not load.
+- `permissions.json` — permission-gate policy: mode, allow/deny/ask rules, extra
+  vault paths, and safe roots.
 - `mcp.json` — the configured global MCP servers; the browser QA server is
   `chrome-devtools`.
 - `themes/`, `models.json.template`, `package.json`, and `package-lock.json` —
@@ -57,6 +61,46 @@ Herdr is external too. The linked skill resolves to `~/.agents/skills/herdr`;
 install it independently on a new machine. Setup leaves Herdr's managed
 `extensions/herdr-agent-state.ts` to Herdr and skips the external skill symlink.
 It does not overwrite registry-managed nono files or their diagnostic guidance.
+
+## Permission gate
+
+`extensions/permission-gate.ts` classifies every `bash`, `read`, `write`, `edit`,
+`grep`, `find`, and `ls` call deterministically. There is no model in the loop.
+
+| Mode | Prompts | Hard blocks |
+| --- | --- | --- |
+| `bypass` (default) | never | credential vault + catastrophic commands |
+| `guard` | once per shape, remembered for the session | vault + catastrophic + deny rules |
+| `off` | never | none |
+
+- **Vault** (blocked in every mode except `off`): `~/.ssh`, `~/.aws`, `~/.npmrc`,
+  `~/.pi/agent/auth.json`, macOS keychains, `/etc/sudoers`, `*.pem`, `*.p12`,
+  `.tfstate`, and anything added with `/permissions vault <path>`. Paths are
+  checked lexically and through `realpath`, so symlink escapes are caught.
+- **Catastrophic floor**: recursive delete of `/`, `~`, `$HOME`, `/etc`, `/usr`,
+  `/var`; `sudo`; `curl … | sh`; `mkfs`; writes to raw devices; `chmod 777`/setuid;
+  fork bombs.
+- **Shell operators are not dangerous by themselves.** Commands are split on
+  `&&`, `||`, `;`, `|`, and redirections and each segment is classified
+  separately, so `git status --short && git diff -- src/x` is allowed.
+- Headless subagents keep the fail-closed rules: no MCP except the configured
+  `chrome-devtools` browser server for the user-defined `browser-tester` role,
+  no publishing or `git push` (`PI_PERMISSION_NO_PUBLISH=1`), and unknown tools
+  are blocked.
+
+```sh
+/permissions                       # status: mode, grants, rules, audit path
+/permissions guard|bypass|off      # switch mode (persisted to permissions.json)
+/permissions allow|deny|ask <regex>
+/permissions vault <path>          # hard-block a path
+/permissions safe-root <path>      # treat a directory as a safe write root
+/permissions grants                # session grants
+/permissions log [n]               # tail of the redacted audit log
+```
+
+The footer shows the current mode (`Permissions: BYPASS`, `GUARDED`, or `OFF`).
+Changing the gate's own source or policy requires editing the file yourself; in
+`guard` mode the agent is blocked from rewriting them.
 
 ## Tests and safety
 

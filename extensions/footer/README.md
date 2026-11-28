@@ -11,7 +11,7 @@ A customizable two-row footer for the pi coding agent. Provides a rich status ba
 Row 1 left:  π | <model name> (<provider>) | <folder> <path> <branch> <dirty>
 Row 1 right: <context bar> <pct%> / <max tokens>
 
-Row 2 left:  Thinking: <LEVEL> | Caveman mode: <VALUE> | Plan mode: <VALUE> | Chat mode: <VALUE> | Permissions: <SAFE|GUARDED>
+Row 2 left:  Thinking: <LEVEL> | Caveman mode: <VALUE> | Plan mode: <VALUE> | Chat mode: <VALUE> | Permissions: <BYPASS|GUARDED|OFF>
 Row 2 right: T: <total> (<cached> cached) ↑ <in> ↓ <out> | $<cost>
 ```
 
@@ -72,7 +72,7 @@ See `footer.example.json` in this directory for a full annotated example.
 | `caveman` | `Caveman mode: <MODE>` | Hidden when caveman extension not loaded |
 | `plan_mode` | `Plan mode: <MODE>` | Hidden when plan-mode extension not loaded |
 | `chat_mode` | `Chat mode: <MODE>` | Hidden when chat-mode extension not loaded |
-| `permissions` | `Permissions: SAFE` or `Permissions: GUARDED` | Shows whether safe operations are enabled for this session; defaults to guarded |
+| `permissions` | `Permissions: BYPASS`, `GUARDED`, or `OFF` | Shows the permission-gate mode; `BYPASS` is the default and prompts for nothing except vault paths and destructive commands |
 | `token_total` | `T: <total> (<cached> cached) ↑ <in> ↓ <out>` | Labels dim, numbers in `tokens` colour (`muted` by default) |
 | `token_in` | Input tokens | Available for custom layouts |
 | `token_out` | Output tokens | Available for custom layouts |

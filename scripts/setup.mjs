@@ -12,7 +12,7 @@ const DEFAULT_TARGET = path.join(os.homedir(), '.pi', 'agent')
 const MANIFEST = '.pi-agent-managed.json'
 const BACKUPS = '.pi-agent-backups'
 const URL_PLACEHOLDER = '${PI_LLAMA_CPP_URL}'
-const CONFIG_FILES = new Set(['settings.json', 'mcp.json', 'models.json'])
+const CONFIG_FILES = new Set(['settings.json', 'mcp.json', 'models.json', 'permissions.json'])
 const REQUIRED_FILES = [
   'settings.json',
   'mcp.json',
@@ -21,6 +21,7 @@ const REQUIRED_FILES = [
   'README.md',
   'package.json',
   'package-lock.json',
+  'permissions.json',
   'setup.sh',
   'models.json.template',
   'scripts/setup.mjs',

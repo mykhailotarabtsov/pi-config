@@ -1,7 +1,7 @@
 {
-  "lastChangelogVersion": "1.5.2",
-  "defaultProvider": "llama.cpp",
-  "defaultModel": "ggml-org/gemma-4-12B-it-GGUF:Q4_0",
+  "lastChangelogVersion": "1.6.1",
+  "defaultProvider": "home-llama",
+  "defaultModel": "qwen-local",
   "agents": {
     "defaults": {
       "timeoutSeconds": 120

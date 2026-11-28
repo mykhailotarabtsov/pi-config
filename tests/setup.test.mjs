@@ -30,6 +30,7 @@ async function fixture(root, { old = true } = {}) {
     ],
   }))
   await writeFile(path.join(root, 'mcp.json'), JSON.stringify({ mcpServers: { fixture: { command: 'fixture' } } }))
+  await writeFile(path.join(root, 'permissions.json'), JSON.stringify({ mode: 'bypass', allow: [], deny: [], ask: [], vault: [], safeRoots: [] }))
   await writeFile(path.join(root, 'APPEND_SYSTEM.md'), '# fixture\n')
   await writeFile(path.join(root, 'AGENTS.md'), '# agents\n')
   await writeFile(path.join(root, 'README.md'), '# setup\n')
