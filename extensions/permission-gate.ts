@@ -555,86 +555,130 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
-  pi.registerCommand("permissions", {
-    description: "Show or change permission-gate mode and rules",
-    handler: async (args, ctx) => {
-      const action = String(args ?? "").trim();
-      if (!action) {
-        pi.sendMessage({
-          customType: "permission-gate",
-          content: [
-            "**Permission Gate**",
-            "",
-            `- Mode: ${policy.mode}`,
-            `- Vault bases: ${VAULT_DIRS.length + vaultExtra.length}`,
-            `- Session grants: ${sessionGrants.size}`,
-            `- Rules: ${policy.allow.length} allow, ${policy.deny.length} deny, ${policy.ask.length} ask`,
-            `- Audit: ${auditPath()}`,
-            "",
-            "`/permissions bypass|guard|off`",
-            "`/permissions allow|deny|ask <regex>`",
-            "`/permissions vault <path>` · `/permissions safe-root <path>`",
-            "`/permissions grants` · `/permissions log [n]` · `/permissions clear`",
-          ].join("\n"),
-          display: true,
-        });
-        return;
-      }
+  const MODES: Mode[] = ["bypass", "guard", "off"];
+  const MODE_HINTS: Record<Mode, string> = {
+    bypass: "bypass - prompts for nothing; vault paths and destructive commands stay blocked",
+    guard: "guard - asks once for .env, out-of-project writes and gray-zone commands",
+    off: "off - the gate is disabled completely",
+  };
 
-      if (action === "bypass" || action === "guard" || action === "off") {
-        policy = { ...policy, mode: action };
-        persistPolicy(policy);
-        publishState();
-        ctx.ui.notify(`Permission mode: ${action}`, "info");
-        return;
-      }
+  function parseMode(value: string): Mode | null {
+    const normalized = value.toLowerCase();
+    if (normalized === "b" || normalized === "bypass") return "bypass";
+    if (normalized === "g" || normalized === "guard") return "guard";
+    if (normalized === "o" || normalized === "off") return "off";
+    return null;
+  }
 
-      if (action === "grants") {
-        const grants = [...sessionGrants];
-        pi.sendMessage({ customType: "permission-gate", content: grants.length ? grants.join("\n") : "No session grants.", display: true });
-        return;
-      }
+  function setMode(mode: Mode, ctx: ExtensionContext) {
+    policy = { ...policy, mode };
+    persistPolicy(policy);
+    publishState();
+    ctx.ui.notify(`Permission mode: ${mode.toUpperCase()}`, mode === "off" ? "warning" : "info");
+  }
 
-      if (action === "clear") {
-        sessionGrants.clear();
-        ctx.ui.notify("Session grants cleared", "info");
-        return;
-      }
+  function cycleMode(ctx: ExtensionContext) {
+    const next = MODES[(MODES.indexOf(policy.mode) + 1) % MODES.length];
+    setMode(next, ctx);
+  }
 
-      if (action.startsWith("log")) {
-        const count = Number(action.split(/\s+/)[1]) || 20;
-        try {
-          const tail = readFileSync(auditPath(), "utf8").trim().split("\n").slice(-count);
-          pi.sendMessage({ customType: "permission-gate", content: tail.length ? tail.join("\n") : "No audit entries.", display: true });
-        } catch {
-          ctx.ui.notify("No audit log yet", "info");
-        }
-        return;
-      }
+  function showStatus() {
+    pi.sendMessage({
+      customType: "permission-gate",
+      content: [
+        "**Permission Gate**",
+        "",
+        `- Mode: ${policy.mode}`,
+        `- Vault bases: ${VAULT_DIRS.length + vaultExtra.length}`,
+        `- Session grants: ${sessionGrants.size}`,
+        `- Rules: ${policy.allow.length} allow, ${policy.deny.length} deny, ${policy.ask.length} ask`,
+        `- Audit: ${auditPath()}`,
+        "",
+        "Switch mode: `/bypass`, `/guard`, `/off`, or `ctrl+shift+p` to cycle.",
+        "Rules: `/perm allow|deny|ask <regex>`, `/perm vault <path>`, `/perm safe-root <path>`",
+        "Other: `/perm grants` · `/perm log [n]` · `/perm clear`",
+      ].join("\n"),
+      display: true,
+    });
+  }
 
-      const rule = /^(allow|deny|ask|vault|safe-root)\s+(.+)$/.exec(action);
-      if (rule) {
-        const kind = rule[1];
-        const value = rule[2];
-        if (kind === "vault" || kind === "safe-root") {
-          const key = kind === "vault" ? "vault" : "safeRoots";
-          policy = { ...policy, [key]: [...policy[key as "vault" | "safeRoots"], expand(value)] };
-          vaultExtra = policy.vault;
-        } else {
-          try {
-            new RegExp(value);
-          } catch (error) {
-            ctx.ui.notify(`Invalid regex: ${(error as Error).message}`, "error");
-            return;
-          }
-          policy = { ...policy, [kind as "allow" | "deny" | "ask"]: [...policy[kind as "allow" | "deny" | "ask"], value] };
-        }
-        persistPolicy(policy);
-        ctx.ui.notify(`Saved ${kind} rule: ${value}`, "info");
-        return;
-      }
+  for (const mode of MODES) {
+    pi.registerCommand(mode, {
+      description: MODE_HINTS[mode],
+      handler: async (_args, ctx) => setMode(mode, ctx),
+    });
+  }
 
-      ctx.ui.notify("Unknown /permissions action", "warning");
-    },
+  pi.registerShortcut("ctrl+shift+p", {
+    description: "Cycle permission mode: bypass -> guard -> off",
+    handler: async (ctx) => cycleMode(ctx),
   });
+
+  const permissionsHandler = async (args: string, ctx: ExtensionContext) => {
+    const action = String(args ?? "").trim();
+    if (!action) {
+      showStatus();
+      return;
+    }
+
+    const mode = parseMode(action);
+    if (mode) {
+      setMode(mode, ctx);
+      return;
+    }
+    if (action === "cycle" || action === "toggle") {
+      cycleMode(ctx);
+      return;
+    }
+
+    if (action === "grants") {
+      const grants = [...sessionGrants];
+      pi.sendMessage({ customType: "permission-gate", content: grants.length ? grants.join("\n") : "No session grants.", display: true });
+      return;
+    }
+
+    if (action === "clear") {
+      sessionGrants.clear();
+      ctx.ui.notify("Session grants cleared", "info");
+      return;
+    }
+
+    if (action.startsWith("log")) {
+      const count = Number(action.split(/\s+/)[1]) || 20;
+      try {
+        const tail = readFileSync(auditPath(), "utf8").trim().split("\n").slice(-count);
+        pi.sendMessage({ customType: "permission-gate", content: tail.length ? tail.join("\n") : "No audit entries.", display: true });
+      } catch {
+        ctx.ui.notify("No audit log yet", "info");
+      }
+      return;
+    }
+
+    const rule = /^(allow|deny|ask|vault|safe-root)\s+(.+)$/.exec(action);
+    if (rule) {
+      const kind = rule[1];
+      const value = rule[2];
+      if (kind === "vault" || kind === "safe-root") {
+        const key = kind === "vault" ? "vault" : "safeRoots";
+        policy = { ...policy, [key]: [...policy[key as "vault" | "safeRoots"], expand(value)] };
+        vaultExtra = policy.vault;
+      } else {
+        try {
+          new RegExp(value);
+        } catch (error) {
+          ctx.ui.notify(`Invalid regex: ${(error as Error).message}`, "error");
+          return;
+        }
+        policy = { ...policy, [kind as "allow" | "deny" | "ask"]: [...policy[kind as "allow" | "deny" | "ask"], value] };
+      }
+      persistPolicy(policy);
+      ctx.ui.notify(`Saved ${kind} rule: ${value}`, "info");
+      return;
+    }
+
+    ctx.ui.notify("Unknown /permissions action. Try /bypass, /guard, /off.", "warning");
+  };
+
+  pi.registerCommand("permissions", { description: "Show or change permission-gate mode and rules", handler: permissionsHandler });
+  pi.registerCommand("perm", { description: "Short form of /permissions", handler: permissionsHandler });
 }

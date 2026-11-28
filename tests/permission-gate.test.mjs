@@ -35,13 +35,15 @@ async function withFixture(run) {
 
 function createHarness() {
   const handlers = new Map()
-  let commandHandler
+  const commands = new Map()
+  const shortcuts = new Map()
   const selections = []
   const messages = []
   const pi = {
     events: { emit() {} },
     on(event, callback) { handlers.set(event, callback) },
-    registerCommand(name, command) { if (name === 'permissions') commandHandler = command.handler },
+    registerCommand(name, command) { commands.set(name, command.handler) },
+    registerShortcut(key, command) { shortcuts.set(key, command.handler) },
     sendMessage(message) { messages.push(message) },
     getAllTools() { return [] },
   }
@@ -62,7 +64,9 @@ function createHarness() {
   return {
     callTool: (toolName, input, context = {}) => handlers.get('tool_call')({ toolName, input }, contextFor(context)),
     callBash: (command, context = {}) => handlers.get('user_bash')({ command, cwd: context.cwd }, contextFor(context)),
-    permissions: (args = '', context = {}) => commandHandler(args, contextFor({ ...context, hasUI: true })),
+    runCommand: (name, args = '', context = {}) => commands.get(name)(args, contextFor({ ...context, hasUI: true })),
+    permissions: (args = '', context = {}) => commands.get('permissions')(args, contextFor({ ...context, hasUI: true })),
+    shortcuts: shortcuts,
     startSession: () => handlers.get('session_start')({}, contextFor()),
     shutdown: () => handlers.get('session_shutdown')({}, {}),
     selections,
@@ -211,6 +215,37 @@ test('deny and vault rules from /permissions persist to permissions.json', async
     await mkdir(path.join(home, 'secret-vault'), { recursive: true })
     const vaultRead = await harness.callTool('read', { path: path.join('/tmp', 'secret-vault', 'key.pem') }, { cwd: project })
     assert.equal(vaultRead?.block, true)
+  })
+})
+
+test('one-word commands and single letters switch the mode', async () => {
+  await withFixture(async ({ project, agentDir }) => {
+    const harness = createHarness()
+    for (const [command, expected] of [['guard', 'guard'], ['off', 'off'], ['bypass', 'bypass']]) {
+      await harness.runCommand(command, '', { cwd: project })
+      assert.equal(globalThis.__permissionGate.mode, expected, `/${command}`)
+    }
+    await harness.runCommand('perm', 'g', { cwd: project })
+    assert.equal(globalThis.__permissionGate.mode, 'guard')
+    await harness.runCommand('perm', 'b', { cwd: project })
+    assert.equal(globalThis.__permissionGate.mode, 'bypass')
+    await harness.runCommand('perm', 'o', { cwd: project })
+    assert.equal(globalThis.__permissionGate.mode, 'off')
+    assert.equal(JSON.parse(await readFile(path.join(agentDir, 'permissions.json'), 'utf8')).mode, 'off')
+  })
+})
+
+test('ctrl+shift+p cycles bypass -> guard -> off -> bypass', async () => {
+  await withFixture(async ({ project }) => {
+    const harness = createHarness()
+    const cycle = harness.shortcuts.get('ctrl+shift+p')
+    assert.ok(cycle, 'the gate registers a cycle shortcut')
+    const ctx = { cwd: project, hasUI: true, ui: { select: async () => 'Block', notify() {} } }
+    const expected = ['guard', 'off', 'bypass']
+    for (const mode of expected) {
+      await cycle(ctx)
+      assert.equal(globalThis.__permissionGate.mode, mode)
+    }
   })
 })
 

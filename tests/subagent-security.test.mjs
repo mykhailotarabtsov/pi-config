@@ -50,6 +50,7 @@ function harness(extra = {}) {
     events: { emit() {} },
     on(name, handler) { handlers.set(name, handler) },
     registerCommand() {},
+    registerShortcut() {},
     sendMessage() {},
     getAllTools() { return extra.tools ?? [] },
   }
@@ -185,6 +186,7 @@ test('subagent registration preserves native errors while normalizing details an
     on(name, handler) { handlers.set(name, handler) },
     registerTool(tool) { tools.push(tool) },
     registerCommand() {},
+    registerShortcut() {},
     getAllTools() { return [] },
   }
   subagent(pi)
@@ -208,7 +210,7 @@ test('untrusted project agents cannot bypass confirmation with confirmProjectAge
     await writeFile(path.join(projectAgents, 'local.md'), '---\nname: local\ndescription: local\ntools: read\n---\n')
     process.env.PI_CODING_AGENT_DIR = agentDir
     const tools = []
-    const pi = { on() {}, registerTool(tool) { tools.push(tool) }, registerCommand() {}, getAllTools() { return [] } }
+    const pi = { on() {}, registerTool(tool) { tools.push(tool) }, registerCommand() {}, registerShortcut() {}, getAllTools() { return [] } }
     subagent(pi)
     const tool = tools.find((entry) => entry.name === 'subagent')
     await assert.rejects(

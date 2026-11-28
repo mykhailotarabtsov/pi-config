@@ -89,14 +89,18 @@ It does not overwrite registry-managed nono files or their diagnostic guidance.
   are blocked.
 
 ```sh
-/permissions                       # status: mode, grants, rules, audit path
-/permissions guard|bypass|off      # switch mode (persisted to permissions.json)
-/permissions allow|deny|ask <regex>
-/permissions vault <path>          # hard-block a path
-/permissions safe-root <path>      # treat a directory as a safe write root
-/permissions grants                # session grants
-/permissions log [n]               # tail of the redacted audit log
+/bypass   /guard   /off            # one word, no arguments — that is all you need
+ctrl+shift+p                       # cycle bypass -> guard -> off
+/perm                            # status: mode, grants, rules, audit path
+/perm g|b|o                      # same as the one-word commands
+/perm cycle                      # cycle the mode
+/perm allow|deny|ask <regex>     # persistent rules
+/perm vault <path>               # hard-block a path
+/perm safe-root <path>           # treat a directory as a safe write root
+/perm grants · /perm log [n] · /perm clear
 ```
+
+The mode is written to `permissions.json`, so it survives restarts.
 
 The footer shows the current mode (`Permissions: BYPASS`, `GUARDED`, or `OFF`).
 Changing the gate's own source or policy requires editing the file yourself; in
