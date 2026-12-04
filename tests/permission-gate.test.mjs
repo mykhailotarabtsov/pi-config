@@ -218,6 +218,39 @@ test('deny and vault rules from /permissions persist to permissions.json', async
   })
 })
 
+test('ask rules prompt for matching commands and remember the grant', async () => {
+  await withFixture(async ({ project }) => {
+    const harness = createHarness()
+    await harness.permissions('ask npm install')
+
+    const blocked = await harness.callBash('npm install left-pad', { cwd: project, hasUI: true, choice: 'Block' })
+    assert.ok(blocked?.result, 'a blocked ask rule must deny the command')
+    assert.match(blocked.result.output, /ask rule/)
+
+    const approved = await harness.callBash('npm install left-pad', { cwd: project, hasUI: true, choice: 'Allow this command for this session' })
+    assert.equal(approved, undefined, 'an approved ask rule allows the command')
+    assert.equal(await harness.callBash('npm install left-pad', { cwd: project }), undefined, 'the grant is remembered for the session')
+
+    assert.equal(await harness.callBash('npm test', { cwd: project, hasUI: true, choice: 'Block' }), undefined, 'non-matching commands are untouched')
+  })
+})
+
+test('bare relative vault paths in bash resolve against cwd and are blocked', async () => {
+  await withFixture(async ({ home, project }) => {
+    await mkdir(path.join(home, '.ssh'), { recursive: true })
+    const harness = createHarness()
+
+    const escaped = await harness.callBash('cat .ssh/id_rsa', { cwd: home, hasUI: true, choice: 'Allow once' })
+    assert.ok(escaped?.result, '.ssh/id_rsa relative to the home cwd must be blocked')
+    assert.match(escaped.result.output, /[Vv]ault/)
+
+    // The same relative shape inside the project is ordinary project data.
+    await mkdir(path.join(project, '.ssh'), { recursive: true })
+    await writeFile(path.join(project, '.ssh', 'config'), 'Host example')
+    assert.equal(await harness.callBash('cat .ssh/config', { cwd: project, hasUI: true, choice: 'Block' }), undefined)
+  })
+})
+
 test('one-word commands and single letters switch the mode', async () => {
   await withFixture(async ({ project, agentDir }) => {
     const harness = createHarness()

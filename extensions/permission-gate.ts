@@ -13,6 +13,9 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
       outside the project root, and other gray-zone actions.
     off              - the gate does nothing.
 
+  User rules apply in every active mode: `deny` regexes block outright and
+  `ask` regexes prompt once per command, like the automatic prompts.
+
   Design rule: determinism before friction. Commands are classified by what each
   pipeline segment does, not by the presence of shell operators. Trust is
   persistent (permissions.json), and headless subagents read the same policy
@@ -213,6 +216,10 @@ function commandPaths(command: string, cwd: string): string[] {
   const patterns = [
     /(?:^|\s)(~\/|\/|\.{1,2}\/)[^\s;&|`$()<>]+/g,
     /(["'])((?:~\/|\/|\.{1,2}\/)[^"';&|`$()<>]+)\1/g,
+    // Bare relative paths such as `.ssh/config` or `src/data.json` also resolve
+    // against cwd, so the vault check must see them.
+    /(?:^|\s)((?:[A-Za-z0-9_.-]+\/)+[^\s;&|`$()<>]+)/g,
+    /(["'])((?:[A-Za-z0-9_.-]+\/)+[^"';&|`$()<>]+)\1/g,
   ];
   for (const pattern of patterns) {
     for (const match of command.matchAll(pattern)) {
@@ -430,6 +437,19 @@ export default function (pi: ExtensionAPI) {
       record({ mode: policy.mode, tool: "bash", action: "deny", reason: classification.reason, command });
       return { allowed: false, reason: `Vault: ${classification.reason}` };
     }
+
+    const askRule = matchesRule(policy.ask, command);
+    if (askRule) {
+      const grantKey = `ask:${command}`;
+      if (!sessionGrants.has(grantKey)) {
+        const approved = await askOnce("Permission Gate", command.slice(0, 400), ctx, "Allow this command for this session");
+        record({ mode: policy.mode, tool: "bash", action: approved ? "ask-rule-allow" : "ask-rule-block", reason: `ask rule ${askRule}`, command });
+        if (!approved) return { allowed: false, reason: `Blocked by permissions.json ask rule: ${askRule}` };
+        sessionGrants.add(grantKey);
+      }
+      return { allowed: true };
+    }
+
     if (classification.tier === "safe") return { allowed: true };
 
     if (policy.mode === "bypass") return { allowed: true };

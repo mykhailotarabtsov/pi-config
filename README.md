@@ -73,6 +73,9 @@ It does not overwrite registry-managed nono files or their diagnostic guidance.
 | `guard` | once per shape, remembered for the session | vault + catastrophic + deny rules |
 | `off` | never | none |
 
+User rules apply in every active mode: `/perm deny <regex>` blocks outright and
+`/perm ask <regex>` prompts once per command shape before allowing it.
+
 - **Vault** (blocked in every mode except `off`): `~/.ssh`, `~/.aws`, `~/.npmrc`,
   `~/.pi/agent/auth.json`, macOS keychains, `/etc/sudoers`, `*.pem`, `*.p12`,
   `.tfstate`, and anything added with `/permissions vault <path>`. Paths are
